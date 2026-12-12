@@ -1,0 +1,218 @@
+ 
+name: TaxLensLK CI
+
+on:
+  pull_request:
+    branches:
+      - main
+
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+
+  # ==========================================
+  # 1. Detect changed services
+  # ==========================================
+
+  detect-changes:
+    runs-on: ubuntu-latest
+
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend: ${{ steps.filter.outputs.backend }}
+      ai-service: ${{ steps.filter.outputs.ai-service }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed files
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            frontend:
+              - 'frontend/**'
+              - '.github/workflows/ci.yml'
+
+            backend:
+              - 'backend/**'
+              - '.github/workflows/ci.yml'
+
+            ai-service:
+              - 'ai-service/**'
+              - '.github/workflows/ci.yml'
+
+  # ==========================================
+  # 2. Frontend CI - React
+  # ==========================================
+
+  frontend-ci:
+    needs: detect-changes
+    if: github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Build frontend
+        run: npm run build
+
+  # ==========================================
+  # 3. Backend CI - ASP.NET Core
+  # ==========================================
+
+  backend-ci:
+    needs: detect-changes
+    if: github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+
+      - name: Restore dependencies
+        run: dotnet restore TaxLensLK.Api.csproj
+
+      - name: Build backend
+        run: dotnet build TaxLensLK.Api.csproj --configuration Release --no-restore
+
+  # ==========================================
+  # 4. AI Service CI - FastAPI
+  # ==========================================
+
+  ai-service-ci:
+    needs: detect-changes
+    if: github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.ai-service == 'true'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: ai-service
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.17'
+          cache: 'pip'
+          cache-dependency-path: ai-service/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Check dependency compatibility
+        run: python -m pip check
+
+      - name: Check Python syntax
+        run: python -m compileall -q .
+
+  # ==========================================
+  # 5. Final CI Gate
+  # ==========================================
+
+  ci-gate:
+    needs:
+      - detect-changes
+      - frontend-ci
+      - backend-ci
+      - ai-service-ci
+
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify CI results
+        shell: bash
+
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+
+          FRONTEND_CHANGED: ${{ needs.detect-changes.outputs.frontend }}
+          FRONTEND_RESULT: ${{ needs.frontend-ci.result }}
+
+          BACKEND_CHANGED: ${{ needs.detect-changes.outputs.backend }}
+          BACKEND_RESULT: ${{ needs.backend-ci.result }}
+
+          AI_CHANGED: ${{ needs.detect-changes.outputs.ai-service }}
+          AI_RESULT: ${{ needs.ai-service-ci.result }}
+
+        run: |
+          if [[ "$DETECT_RESULT" != "success" ]]; then
+            echo "Change detection failed."
+            exit 1
+          fi
+
+          check_service() {
+            local service="$1"
+            local changed="$2"
+            local result="$3"
+
+            if [[ "$changed" != "true" && "$changed" != "false" ]]; then
+              echo "$service has an invalid change detection result."
+              exit 1
+            fi
+
+            if [[ "$EVENT_NAME" == "workflow_dispatch" || "$changed" == "true" ]]; then
+              if [[ "$result" != "success" ]]; then
+                echo "$service CI failed: $result"
+                exit 1
+              fi
+
+              echo "$service CI passed."
+            else
+              if [[ "$result" != "skipped" && "$result" != "success" ]]; then
+                echo "$service CI returned an unexpected result: $result"
+                exit 1
+              fi
+
+              echo "$service CI was not required."
+            fi
+          }
+
+          check_service "Frontend" "$FRONTEND_CHANGED" "$FRONTEND_RESULT"
+          check_service "Backend" "$BACKEND_CHANGED" "$BACKEND_RESULT"
+          check_service "AI Service" "$AI_CHANGED" "$AI_RESULT"
+
+          echo "All required CI checks passed."
