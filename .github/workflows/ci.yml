@@ -239,3 +239,5 @@ jobs:
           check_service "AI Service" "$AI_CHANGED" "$AI_RESULT"
 
           echo "All required CI checks passed."
+
+# Temporary CI selection probe
